@@ -1,4 +1,5 @@
 import asyncio
+import html
 import logging
 import os
 import random
@@ -64,7 +65,8 @@ def format_team(game, team):
         p = game["players"][uid]
         status = {
             "active": "", "waiting": " [WAITING]", "reserve": " [RESERVE]",
-            "out": " [ELIMINATED]", "removed": " [REMOVED]"
+            "eliminated": " [ELIMINATED]", "timeout_out": " [TIMEOUT - OUT]",
+            "removed": " [REMOVED]"
         }.get(p["status"], "")
         crown = " 👑" if game["captains"][team] == uid else ""
         lines.append(f" 🔸 {pos}. {p['name']}{crown}{status}")
@@ -156,7 +158,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "🏆 KABADDI ARENA COMMANDS 🏆\n\n"
         "SETUP\n/newgame ROUNDS [SECONDS] (example /newgame 10 60)\n"
-        "/join_A — join Team A\n/join_B — join Team B\n"
+        "/join_a — join Team A\n/join_b — join Team B\n"
         "/teamname A NAME — rename Team A\n"
         "/setcaptain A POSITION — appoint Team A captain\n"
         "/setcaptain B POSITION — appoint Team B captain\n"
@@ -197,6 +199,7 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "players": {}, "teams": {"A": [], "B": []},
         "team_names": {"A": "Team A", "B": "Team B"},
         "captains": {"A": None, "B": None}, "scores": {"A": 0, "B": 0},
+        "revive_tokens": {"A": 0, "B": 0},
         "round": 1, "rounds_total": rounds, "raid_seconds": seconds,
         "attacking": None, "raid": None, "timer_task": None,
         "started": False, "paused": False, "finished": False,
@@ -205,10 +208,28 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"🏆 NEW MATCH CREATED!\n👑 Game Host: {player_name(u)}\n"
         f"🏁 Rounds: {rounds}\n⏱️ Submission window: {seconds} seconds per raid\n\n"
-        "Players: /join_A or /join_B\n"
+        "Players: /join_a or /join_b\n"
         "Host: appoint captains with /setcaptain A POSITION and /setcaptain B POSITION.\n"
         "Then start the toss using /toss."
     )
+
+
+async def sethost(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    g = get_game(update)
+    if not is_group(update) or not g:
+        return
+    if not is_host(g, update.effective_user.id):
+        return await update.message.reply_text("Only the current host can transfer host control.")
+    if g["started"] or g["toss"]["started"]:
+        return await update.message.reply_text("Host can only be changed before the toss and match start.")
+    if not update.message.reply_to_message:
+        return await update.message.reply_text("Reply to the chosen person's message with /sethost.")
+    target = update.message.reply_to_message.from_user
+    if target.is_bot or target.id in g["players"]:
+        return await update.message.reply_text("The new host must not be a registered player or bot.")
+    old_name = g["host_name"]
+    g["host_id"], g["host_name"] = target.id, player_name(target)
+    await group_say(context, g, f"👑 HOST TRANSFERRED\\n{old_name} handed hosting to {g['host_name']}. The new host cannot play.")
 
 
 async def register_player(update: Update, team: str):
@@ -223,8 +244,12 @@ async def register_player(update: Update, team: str):
     g["players"][u.id] = {"name": player_name(u), "team": team, "status": "waiting", "misses": 0}
     g["teams"][team].append(u.id)
     position = len(g["teams"][team])
-    await update.message.reply_text(
-        f"✅ {player_name(u)} joined {team_label(g, team)} at position {position}."
+    await group_say(
+        context, g,
+        f"✅ PLAYER JOINED\\n\\n"
+        f"👤 {player_name(u)} joined {team_label(g, team)}.\\n"
+        f"📍 Roster position: {position}\\n"
+        f"👥 Team members registered: {len(g['teams'][team])}"
     )
 
 
@@ -238,7 +263,7 @@ async def join_b(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def join(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args or context.args[0].upper() not in ("A", "B"):
-        return await update.message.reply_text("Use /join_A or /join_B.")
+        return await update.message.reply_text("Use /join_a or /join_b.")
     await register_player(update, context.args[0].upper())
 
 
@@ -294,6 +319,38 @@ async def removeplayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"➖ {g['players'][uid]['name']} removed from {team_label(g, team)}. "
         "Roster positions remain unchanged."
     )
+
+
+async def replaceplayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    g = get_game(update)
+    if not is_group(update) or not g:
+        return
+    if not is_host(g, update.effective_user.id):
+        return await update.message.reply_text("Only the host can replace players.")
+    if g["finished"] or g["raid"]:
+        return await update.message.reply_text("Replace players between raids only.")
+    if not update.message.reply_to_message or len(context.args) != 2 or context.args[0].upper() not in ("A", "B"):
+        return await update.message.reply_text("Reply to the incoming player's message: /replaceplayer A POSITION")
+    team = context.args[0].upper()
+    try:
+        pos = int(context.args[1])
+    except ValueError:
+        return await update.message.reply_text("Position must be a number.")
+    if not 1 <= pos <= len(g["teams"][team]):
+        return await update.message.reply_text("That roster position does not exist.")
+    incoming = update.message.reply_to_message.from_user
+    if incoming.is_bot or incoming.id == g["host_id"] or incoming.id in g["players"]:
+        return await update.message.reply_text("That person is already registered, is the host, or is a bot.")
+    old_uid = g["teams"][team][pos - 1]
+    if g["players"][old_uid]["status"] not in ("timeout_out", "removed", "eliminated"):
+        return await update.message.reply_text("Only an out, removed, or eliminated player can be replaced.")
+    if g["captains"][team] == old_uid:
+        g["captains"][team] = None
+    g["players"][old_uid]["status"] = "removed"
+    g["players"][incoming.id] = {"name": player_name(incoming), "team": team,
+                                 "status": "reserve" if g["started"] else "waiting", "misses": 0}
+    g["teams"][team][pos - 1] = incoming.id
+    await group_say(context, g, f"🔄 PLAYER REPLACED\\n{g['players'][old_uid]['name']} replaced by {player_name(incoming)} at {team_label(g, team)} position {pos}.")
 
 
 async def teamname(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -369,15 +426,32 @@ async def toss_choice(update: Update, context: ContextTypes.DEFAULT_TYPE, choice
     if set(g["toss"]["choices"]) != {"A", "B"}:
         return
 
+    choice_a = g["toss"]["choices"]["A"]
+    choice_b = g["toss"]["choices"]["B"]
+
+    # Identical calls always mean a tie. Both captains must choose again.
+    if choice_a == choice_b:
+        g["toss"]["choices"] = {}
+        g["toss"]["coin"] = random.choice(["Heads", "Tails"])
+        await group_say(
+            context, g,
+            "🤝 TOSS TIE! BOTH CAPTAINS CHOSE THE SAME SIDE.\\n\\n"
+            f"Team A called: {choice_a}\\n"
+            f"Team B called: {choice_b}\\n\\n"
+            "🔄 Toss again! Both captains, choose /heads or /tails."
+        )
+        return
+
+    # Opposite calls: the randomly tossed side determines the winner.
     winners = [t for t in ("A", "B") if g["toss"]["choices"][t] == g["toss"]["coin"]]
     if len(winners) != 1:
         g["toss"]["choices"] = {}
         g["toss"]["coin"] = random.choice(["Heads", "Tails"])
-        return await group_say(
+        await group_say(
             context, g,
-            "🔁 TOSS TIE! No single captain won.\n"
-            "A new toss has started. Both captains, choose /heads or /tails again."
+            "🔄 No winner. The toss is being repeated. Both captains, choose /heads or /tails again."
         )
+        return
 
     winner = winners[0]
     g["toss"]["winner"] = winner
@@ -505,7 +579,28 @@ async def select_raider(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def raid_timer(context, chat_id, raider_id):
     try:
-        await asyncio.sleep(GAMES[chat_id]["raid_seconds"])
+        g = GAMES.get(chat_id)
+        if not g:
+            return
+        total = g["raid_seconds"]
+        warning_points = sorted(set([max(1, total // 2), max(1, total - 10)]))
+        elapsed = 0
+        for point in warning_points:
+            await asyncio.sleep(max(0, point - elapsed))
+            current = GAMES.get(chat_id)
+            if not current or current["finished"] or not current["raid"]:
+                return
+            r = current["raid"]
+            if r["raider_id"] != raider_id:
+                return
+            elapsed = point
+            left = max(0, total - elapsed)
+            pending = len(r["defenders"]) - len(r["defender_numbers"])
+            await group_say(context, current,
+                f"⏰ TIME WARNING: {elapsed}s elapsed, {left}s remaining. "
+                f"Pending defender submissions: {pending}."
+            )
+        await asyncio.sleep(max(0, total - elapsed))
         g = GAMES.get(chat_id)
         if g and not g["finished"] and g["raid"] and g["raid"]["raider_id"] == raider_id:
             await resolve_raid(g, context, timed_out=True)
@@ -592,11 +687,12 @@ async def resolve_raid(g, context, timed_out=False):
         player = g["players"][raider]
         player["misses"] = player.get("misses", 0) + 1
         if player["misses"] >= 2:
-            player["status"] = "out"
-            miss_result = "❌ Second missed submission: the raider is eliminated from the match."
+            player["status"] = "timeout_out"
+            miss_result = "🚪 Second missed submission: the raider is OUT and can be replaced by the host."
         else:
             miss_result = "⚠️ First missed submission: warning issued. One more missed submission means elimination."
         g["scores"][defend] += 1
+        g["revive_tokens"][defend] += 1
         result_lines.extend([
             f"⏰ TIME EXPIRED! {player['name']} did not lock a number.",
             miss_result,
@@ -609,8 +705,9 @@ async def resolve_raid(g, context, timed_out=False):
         ]
         if matches:
             g["scores"][attack] += len(matches)
+            g["revive_tokens"][attack] += len(matches)
             for uid in matches:
-                g["players"][uid]["status"] = "out"
+                g["players"][uid]["status"] = "eliminated"
             result_lines.extend([
                 f"🎯 NUMBER MATCHED {len(matches)} TIME(S)!",
                 *[f"❌ {g['players'][uid]['name']} eliminated." for uid in matches],
@@ -618,8 +715,9 @@ async def resolve_raid(g, context, timed_out=False):
                 "Raider survives."
             ])
         else:
-            g["players"][raider]["status"] = "out"
+            g["players"][raider]["status"] = "eliminated"
             g["scores"][defend] += 1
+            g["revive_tokens"][defend] += 1
             result_lines.extend([
                 "🛡️ NO NUMBER MATCH!",
                 f"❌ Raider {g['players'][raider]['name']} eliminated.",
@@ -638,9 +736,9 @@ async def resolve_raid(g, context, timed_out=False):
                 player = g["players"][uid]
                 player["misses"] = player.get("misses", 0) + 1
                 if player["misses"] >= 2:
-                    player["status"] = "out"
+                    player["status"] = "timeout_out"
                     result_lines.append(
-                        f"❌ {player['name']}: second miss, eliminated from the match."
+                        f"🚪 {player['name']}: second miss, OUT and replaceable by host."
                     )
                 else:
                     result_lines.append(
@@ -694,12 +792,64 @@ async def substitute(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not (1 <= out_pos <= len(roster) and 1 <= in_pos <= len(roster)):
         return await update.message.reply_text("Invalid player position.")
     out_uid, in_uid = roster[out_pos - 1], roster[in_pos - 1]
-    if g["players"][out_uid]["status"] != "out":
-        return await update.message.reply_text("Outgoing player must be eliminated.")
+    if g["players"][out_uid]["status"] not in ("eliminated", "timeout_out"):
+        return await update.message.reply_text("Outgoing player must be eliminated or out due to timeout.")
     if g["players"][in_uid]["status"] != "reserve":
         return await update.message.reply_text("Incoming player must be a reserve.")
     g["players"][in_uid]["status"] = "active"
     await update.message.reply_text(f"🔄 {g['players'][in_uid]['name']} is now active. {g['players'][out_uid]['name']} remains eliminated.")
+
+
+async def members(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    g = get_game(update)
+    if not is_group(update) or not g:
+        return
+    lines = ["<b>🏆 KABADDI ARENA — MEMBERS</b>"]
+    eliminated = []
+    for team in ("A", "B"):
+        lines.append(f"\\n<b>{html.escape(team_label(g, team))}</b>")
+        for pos, uid in enumerate(g["teams"][team], 1):
+            player = g["players"][uid]
+            name = html.escape(player["name"])
+            status = player["status"]
+            if status in ("eliminated", "timeout_out", "removed"):
+                lines.append(f"{pos}. <s>{name}</s> — {html.escape(status.replace('_', ' ').upper())}")
+            else:
+                lines.append(f"{pos}. {name} — {html.escape(status.upper())}")
+            if status == "eliminated":
+                eliminated.append(f"• {name} ({html.escape(team_label(g, team))})")
+    lines.append("\\n<b>❌ ELIMINATED PLAYERS</b>")
+    lines.extend(eliminated or ["None"])
+    await update.message.reply_text("\\n".join(lines), parse_mode="HTML")
+
+
+async def revive(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    g = get_game(update)
+    if not is_group(update) or not g:
+        return
+    if not g["started"] or g["finished"] or g["raid"]:
+        return await update.message.reply_text("Revival is available between raids in a live match.")
+    team = captain_team(g, update.effective_user.id)
+    if team is None:
+        return await update.message.reply_text("Only a team captain can revive a teammate.")
+    if not context.args:
+        return await update.message.reply_text("Usage: /revive POSITION")
+    try:
+        pos = int(context.args[0])
+    except ValueError:
+        return await update.message.reply_text("Position must be a number.")
+    if not 1 <= pos <= len(g["teams"][team]):
+        return await update.message.reply_text("That player position does not exist.")
+    uid = g["teams"][team][pos - 1]
+    if g["players"][uid]["status"] != "eliminated":
+        return await update.message.reply_text("Only a kabaddi-eliminated teammate can be revived. Timeout-out players must be replaced.")
+    if g["revive_tokens"][team] < 1:
+        return await update.message.reply_text("No revival token. Your team must score a point first.")
+    if len(active_players(g, team)) >= MAX_ACTIVE_PLAYERS:
+        return await update.message.reply_text("Your team already has 7 active players.")
+    g["players"][uid]["status"] = "active"
+    g["revive_tokens"][team] -= 1
+    await group_say(context, g, f"♻️ KABADDI REVIVAL!\\n{g['players'][uid]['name']} returns to {team_label(g, team)}. Tokens left: {g['revive_tokens'][team]}.")
 
 
 async def roster(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -764,8 +914,10 @@ def main():
     app = Application.builder().token(BOT_TOKEN).build()
     handlers = [
         ("start", start), ("help", help_cmd), ("newgame", newgame),
-        ("join", join), ("join_A", join_a), ("join_B", join_b),
+        ("join", join), ("join_a", join_a), ("join_b", join_b),
         ("addplayer", addplayer), ("removeplayer", removeplayer),
+        ("replaceplayer", replaceplayer), ("sethost", sethost),
+        ("members", members), ("revive", revive),
         ("teamname", teamname), ("setcaptain", setcaptain),
         ("toss", toss), ("heads", heads), ("tails", tails),
         ("raidfirst", raidfirst), ("defendfirst", defendfirst),
