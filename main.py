@@ -131,6 +131,33 @@ def pm_keyboard(context, text="📩 Open bot in private"):
     return InlineKeyboardMarkup([[pm_button(context, text)]])
 
 
+def raid_keyboard(context, g):
+    url = f"https://t.me/{context.bot.username}?start=raid{g['chat_id']}"
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🔐 Open Private Chat & Send Number", url=url)]])
+
+
+def group_message_link(g, message_id):
+    if not message_id:
+        return None
+    if g.get("chat_username"):
+        return f"https://t.me/{g['chat_username']}/{message_id}"
+    cid = str(g["chat_id"])
+    if cid.startswith("-100"):  # supergroup
+        return f"https://t.me/c/{cid[4:]}/{message_id}"
+    return None  # basic groups can't be linked to
+
+
+def back_keyboard(g):
+    r = g.get("raid") or {}
+    link = group_message_link(g, r.get("message_id") or g.get("last_message_id"))
+    if not link:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Back to Match Group", url=link)]])
+
+
+LOCKED_TEXT = "🔒 Number locked!\nThe defenders can now submit their numbers in the match group."
+
+
 def setup_keyboard(context, g):
     rows = []
     if not g["host_id"]:
@@ -287,19 +314,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type != "private":
         return await update.message.reply_text("🏆 Welcome to Kabaddi Arena!\nUse /help to see the match commands.")
     PM_READY.add(user.id)
+    for g in GAMES.values():
+        r = g.get("raid")
+        if not g["finished"] and r and r["raider_id"] == user.id:
+            if r["raider_number"] is not None:
+                return await update.message.reply_text(LOCKED_TEXT, reply_markup=back_keyboard(g))
+            return await update.message.reply_text(
+                "🏃 YOU ARE THE RAIDER!\n\n"
+                "Send only your secret number from 1 to 6 (for example: 4).\n"
+                "Or tap a number below.",
+                reply_markup=number_keyboard(f"num:{g['chat_id']}:"),
+            )
+    if context.args and context.args[0].startswith("raid"):
+        return await update.message.reply_text(
+            "You're not the raider right now. When your captain picks you, tap the button in the group again.")
     await update.message.reply_text(
         "🏆 Welcome to Kabaddi Arena!\n\n"
         "✅ You're all set. When your captain picks you as the raider, I'll message you here "
         "and you can tap your secret number (1–6).\n\n"
         "Team commands are used in the match group."
     )
-    for g in GAMES.values():
-        r = g.get("raid")
-        if not g["finished"] and r and r["raider_id"] == user.id and r["raider_number"] is None:
-            await update.message.reply_text(
-                "🏃 You are the raider right now! Pick your secret number:",
-                reply_markup=number_keyboard(f"num:{g['chat_id']}:"),
-            )
 
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -351,7 +385,8 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text("Rounds: 1-100. Timer: 15-180 seconds.")
     u = update.effective_user
     g = GAMES[cid] = {
-        "chat_id": cid, "creator_id": u.id, "creator_name": player_name(u),
+        "chat_id": cid, "chat_username": update.effective_chat.username, "last_message_id": None,
+        "creator_id": u.id, "creator_name": player_name(u),
         "host_id": None, "host_name": "Not selected",
         "players": {}, "teams": {"A": [], "B": []},
         "team_names": {"A": "Team A", "B": "Team B"},
@@ -844,32 +879,35 @@ async def select_raider(update: Update, context: ContextTypes.DEFAULT_TYPE):
     defenders = active_players(g, defending)
     if not defenders:
         return await update.message.reply_text("There are no active defenders.")
-    try:
-        await context.bot.send_message(
-            raider,
-            f"🏃 YOU ARE THE RAIDER!\n\nTap your secret number (1–6), or send it as a message.\n"
-            f"You have {g['raid_seconds']} seconds.",
-            reply_markup=number_keyboard(f"num:{g['chat_id']}:"),
-        )
-    except TelegramError:
-        return await say(context, g["chat_id"],
-                         f"⚠️ I can't message {mention(raider, pname(g, raider))} privately yet.\n"
-                         "Tap the button below and press <b>Start</b>, then your captain can pick you again.",
-                         pm_keyboard(context))
-    PM_READY.add(raider)
+    if update.effective_chat.username:
+        g["chat_username"] = update.effective_chat.username
     g["raid"] = {
         "raider_id": raider, "raiding_team": team, "defending_team": defending,
         "raider_number": None, "raider_locked": False,
-        "defender_numbers": {}, "defenders": defenders[:],
+        "defender_numbers": {}, "defenders": defenders[:], "message_id": None,
     }
-    await say(context, g["chat_id"],
-              "🏃 <b>RAID STARTED!</b>\n\n"
-              f"⚔️ Raiding: {esc(team_label(g, team))}\n"
-              f"🛡️ Defending: {esc(team_label(g, defending))}\n"
-              f"🏃 Raider: {mention(raider, pname(g, raider))}\n"
-              f"⏱️ {g['raid_seconds']} seconds to lock a secret number in private.\n\n"
-              "🔒 Defenders: wait for the lock confirmation, then pick your number.",
-              pm_keyboard(context, "📩 Raider: send your secret number"))
+    msg = await say(context, g["chat_id"],
+                    "🏃 <b>RAID STARTED!</b>\n\n"
+                    f"Raider: {mention(raider, pname(g, raider))}\n"
+                    f"⚔️ Raiding: {esc(team_label(g, team))}\n"
+                    f"🛡️ Defending: {esc(team_label(g, defending))}\n"
+                    f"⏱️ {g['raid_seconds']} seconds\n\n"
+                    "🔐 Raider: tap the button to open the bot's private chat and send your number (1–6).\n"
+                    "🛡️ Defenders: wait for the lock confirmation.",
+                    raid_keyboard(context, g))
+    if msg:
+        g["raid"]["message_id"] = msg.message_id
+    # Also nudge the raider privately if they've opened the bot before (ignored otherwise).
+    try:
+        await context.bot.send_message(
+            raider,
+            f"🏃 YOU ARE THE RAIDER!\n\nSend only your secret number from 1 to 6.\n"
+            f"You have {g['raid_seconds']} seconds.",
+            reply_markup=number_keyboard(f"num:{g['chat_id']}:"),
+        )
+        PM_READY.add(raider)
+    except TelegramError:
+        pass
     g["timer_task"] = context.application.create_task(raid_timer(context, g["chat_id"], raider))
 
 
@@ -886,7 +924,7 @@ async def send_warning(context, g, left):
                   f"⏰ <b>{left} SECONDS LEFT!</b>\n"
                   f"{mention(raider, pname(g, raider))} hasn't locked a secret number yet.\n"
                   "Missing the deadline is a strike — 2 strikes and you're out.",
-                  pm_keyboard(context, "📩 Raider: send your secret number"))
+                  raid_keyboard(context, g))
         try:
             await context.bot.send_message(
                 raider, f"⏰ {left} seconds left! Pick your secret number now.",
@@ -940,12 +978,14 @@ async def lock_raider_number(context, g, uid, number):
     r["raider_locked"] = True
     cancel_timer(g)
     defenders = ", ".join(mention(d, pname(g, d)) for d in r["defenders"])
-    await say(context, g["chat_id"],
+    msg = await say(context, g["chat_id"],
               f"🔒 {mention(uid, pname(g, uid))} has locked a secret number!\n\n"
               f"🛡️ Defenders: {defenders}\n"
               f"You have <b>{g['raid_seconds']} seconds</b>. Tap a number below "
               "(only you see your pick) or send 1–6 in the chat.",
               number_keyboard("def:"))
+    if msg:
+        r["message_id"] = msg.message_id  # "Back to Match Group" opens this message
     g["timer_task"] = context.application.create_task(raid_timer(context, g["chat_id"], uid))
     await maybe_resolve(g, context)
     return None
@@ -984,8 +1024,11 @@ async def number_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for g in list(GAMES.values()):
             r = g.get("raid")
             if not g["finished"] and r and r["raider_id"] == uid:
+                back = back_keyboard(g)  # capture before the raid can resolve
                 err = await lock_raider_number(context, g, uid, number)
-                return await update.message.reply_text(err or f"🔒 Number {number} locked! Defenders are guessing now.")
+                if err:
+                    return await update.message.reply_text(err, reply_markup=back_keyboard(g) or back)
+                return await update.message.reply_text(LOCKED_TEXT, reply_markup=back_keyboard(g) or back)
         return await update.message.reply_text("You're not the raider right now.")
 
     if not is_group(update):
@@ -1194,12 +1237,13 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not g or g["finished"] or not r or r["raider_id"] != user.id:
             return await q.answer("You're not the raider for an active raid.", show_alert=True)
         PM_READY.add(user.id)
+        back = back_keyboard(g)
         err = await lock_raider_number(context, g, user.id, int(n))
         if err:
             return await q.answer(err, show_alert=True)
         await q.answer(f"🔒 Locked: {n}")
         try:
-            await q.edit_message_text(f"🔒 Your secret number {n} is locked. Defenders are guessing now.")
+            await q.edit_message_text(LOCKED_TEXT, reply_markup=back_keyboard(g) or back)
         except TelegramError:
             pass
         return
