@@ -33,6 +33,22 @@ def gif_list(name):
 
 DEFENDER_OUT_GIFS = gif_list("DEFENDER_OUT_GIF")  # successful raid: defender(s) caught
 RAIDER_OUT_GIFS = gif_list("RAIDER_OUT_GIF")      # tackle: raider caught
+
+# Headline shown on top of the raid result ({raider} / {defenders} are filled in).
+DEFENDER_OUT_CAPTIONS = [
+    "🔥💥 <b>DO OR DIE MASTERCLASS!</b> {raider} strikes and {defenders} is OUT! 🏃‍♂️⚡",
+    "⚡🎯 <b>TOUCH POINT!</b> {raider} got {defenders} and made it back home! 🏠✅",
+    "🐯🔥 <b>WHAT A RAID!</b> {defenders} couldn't escape {raider}! 💨❌",
+    "💪🚀 <b>RAIDER ON FIRE!</b> {defenders} sent to the bench by {raider}! 🪑😵",
+    "👑⚔️ <b>LIGHTNING RAID!</b> {raider} tags {defenders} — OUT! ⚡🎉",
+]
+RAIDER_OUT_CAPTIONS = [
+    "🛡️💥 <b>SUPER TACKLE!</b> {raider} is trapped — RAIDER OUT! 🔒😤",
+    "🧱🚫 <b>WALL OF DEFENCE!</b> {raider} couldn't break through! ❌🛡️",
+    "🤼‍♂️🔥 <b>CAUGHT!</b> The defenders pin down {raider}! 💪✅",
+    "🕸️😵 <b>NO ESCAPE!</b> {raider} walked right into the trap! 🛡️🎯",
+    "🦁⚔️ <b>DEFENCE WINS!</b> {raider} is OUT — what a hold! 🔒👏",
+]
 TEAMS = ("A", "B")
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -1230,6 +1246,9 @@ async def resolve_raid(g, context, timed_out=False):
             lines.append("")
         if matches:
             gifs = DEFENDER_OUT_GIFS
+            lines.insert(0, random.choice(DEFENDER_OUT_CAPTIONS).format(
+                raider=esc(pname(g, raider)),
+                defenders=", ".join(esc(pname(g, u)) for u in matches)) + "\n")
             for uid in matches:
                 put_out(g, uid)
             lines.append(f"🎯 NUMBER MATCHED {len(matches)} TIME(S)! Successful raid.")
@@ -1238,6 +1257,7 @@ async def resolve_raid(g, context, timed_out=False):
                   player=raider, kind="raid")
         else:
             gifs = RAIDER_OUT_GIFS
+            lines.insert(0, random.choice(RAIDER_OUT_CAPTIONS).format(raider=esc(pname(g, raider))) + "\n")
             put_out(g, raider)
             lines.append("🛡️ NO MATCH! Raider tackled.")
             lines.append(f"❌ Raider <s>{esc(pname(g, raider))}</s> is OUT.")
