@@ -24,6 +24,15 @@ WARNING_POINTS = (30, 10, 5)  # seconds remaining when a warning is sent
 OUT_STATUSES = ("out", "timeout_out", "removed")
 STATUS_LABELS = {"out": "OUT", "timeout_out": "OUT (TIMEOUT)", "removed": "REMOVED"}
 ALL_OUT_BONUS = 2
+
+
+def gif_list(name):
+    """Comma-separated GIF links or Telegram file_ids from .env; one is picked at random."""
+    return [x.strip() for x in os.getenv(name, "").split(",") if x.strip()]
+
+
+DEFENDER_OUT_GIFS = gif_list("DEFENDER_OUT_GIF")  # successful raid: defender(s) caught
+RAIDER_OUT_GIFS = gif_list("RAIDER_OUT_GIF")      # tackle: raider caught
 TEAMS = ("A", "B")
 
 logging.basicConfig(format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO)
@@ -124,17 +133,17 @@ def cancel_timer(g):
 
 # ───────────────────────── keyboards ─────────────────────────
 
-def pm_button(context, text="📩 Open bot in private"):
+def pm_button(context, text="▶️ Start bot in private"):
     return InlineKeyboardButton(text, url=f"https://t.me/{context.bot.username}?start=kabaddi")
 
 
-def pm_keyboard(context, text="📩 Open bot in private"):
+def pm_keyboard(context, text="▶️ Start bot in private"):
     return InlineKeyboardMarkup([[pm_button(context, text)]])
 
 
 def raid_keyboard(context, g):
     url = f"https://t.me/{context.bot.username}?start=raid{g['chat_id']}"
-    return InlineKeyboardMarkup([[InlineKeyboardButton("🔐 Open Private Chat & Send Number", url=url)]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Start Bot in Private & Send Number", url=url)]])
 
 
 def group_message_link(g, message_id):
@@ -177,7 +186,7 @@ def next_step(g):
         if not t["started"]:
             return "Host: start the toss with /toss."
         if not t["winner"]:
-            return "Captains: call the toss — tap Heads or Tails."
+            return f"{captain_mention(g, t['caller'])}: call the toss — tap Heads or Tails."
         if not t["decision"]:
             return f"{captain_mention(g, t['winner'])}: choose <b>Raid first</b> or <b>Defend first</b>."
         return "Host: start the match with /startgame."
@@ -196,13 +205,13 @@ def with_next(g, text):
 def setup_keyboard(context, g):
     rows = []
     if not g["host_id"]:
-        rows.append([InlineKeyboardButton("👑 Become host", callback_data="host")])
+        rows.append([InlineKeyboardButton("🎙️ Become host", callback_data="host")])
     rows.append([
         InlineKeyboardButton(f"🔵 Join {team_label(g, 'A')}", callback_data="join:A"),
         InlineKeyboardButton(f"🔴 Join {team_label(g, 'B')}", callback_data="join:B"),
     ])
     rows.append([InlineKeyboardButton(f"{n} rounds", callback_data=f"rounds:{n}") for n in (5, 10, 15, 20)])
-    rows.append([pm_button(context, "📩 Open bot in private (for secret numbers)")])
+    rows.append([pm_button(context, "▶️ Start bot in private (for secret numbers)")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -224,12 +233,14 @@ def first_keyboard():
 
 def format_team(g, team):
     lines = [f"{team_icon(team)} <b>{esc(team_label(g, team))}</b>"]
+    cap = g["captains"][team]
+    lines.append(f"   🎖️ Captain: {mention(cap, pname(g, cap))}" if cap else "   🎖️ Captain: <i>not chosen</i>")
     if not g["teams"][team]:
         lines.append("   No players yet.")
         return "\n".join(lines)
     for pos, uid in enumerate(g["teams"][team], 1):
         p = g["players"][uid]
-        crown = " 👑" if g["captains"][team] == uid else ""
+        crown = " — <b>Captain</b>" if g["captains"][team] == uid else ""
         if p["status"] in OUT_STATUSES:
             lines.append(f"   {pos}. <s>{esc(p['name'])}</s>{crown} — {STATUS_LABELS[p['status']]}")
         else:
@@ -257,7 +268,7 @@ def announcement(g):
     a = g["attacking"]
     return (
         "🏆 <b>KABADDI ARENA</b> 🏆\n\n"
-        f"👑 Host: {esc(g['host_name'])}\n"
+        f"🎙️ Host: {esc(g['host_name'])}\n"
         f"⚔️ Raiding first: {esc(team_label(g, a))}\n"
         f"🛡️ Defending first: {esc(team_label(g, other(a)))}\n\n"
         f"{format_team(g, 'A')}\n\n{format_team(g, 'B')}\n\n"
@@ -271,7 +282,7 @@ def scoreboard(g):
     text = (
         f"🏆 <b>KABADDI ARENA SCOREBOARD</b> 🏆\nStatus: {state}\n"
         f"Round: {min(g['round'], g['rounds_total'])}/{g['rounds_total']}\n"
-        f"👑 Host: {esc(g['host_name'])}\n\n"
+        f"🎙️ Host: {esc(g['host_name'])}\n\n"
         f"🔵 {esc(team_label(g, 'A'))}: <b>{g['scores']['A']}</b> points "
         f"(active {len(active_players(g, 'A'))})\n"
         f"🔴 {esc(team_label(g, 'B'))}: <b>{g['scores']['B']}</b> points "
@@ -294,6 +305,18 @@ async def say(context, chat_id, text, markup=None):
         )
     except TelegramError:
         logger.exception("Unable to send message")
+
+
+async def say_gif(context, chat_id, gifs, text, markup=None):
+    """Send a GIF with the text as its caption; fall back to plain text if no GIF or it fails."""
+    if gifs and len(text) <= 1024:
+        try:
+            return await context.bot.send_animation(
+                chat_id=chat_id, animation=random.choice(gifs), caption=text,
+                parse_mode="HTML", reply_markup=markup)
+        except TelegramError:
+            logger.exception("Unable to send GIF, sending text instead")
+    return await say(context, chat_id, text, markup)
 
 
 async def need_game(update):
@@ -373,7 +396,7 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/teamname A NAME — host renames a team\n"
         "/setcaptain A POSITION — host chooses a captain (or reply to the player)\n"
         "/changecaptain A POSITION — host changes a captain\n"
-        "/toss — host starts the toss, then a captain taps Heads/Tails\n"
+        "/toss — host starts the toss; the named captain taps Heads/Tails, the winner picks raid/defend\n"
         "/startgame — host starts the match\n\n"
         "TEAM MANAGEMENT (host, or that team's captain — any time)\n"
         "/addplayer A — reply to a person's message\n"
@@ -386,7 +409,8 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Kabaddi rules: a player who is caught is OUT, not eliminated. Every point your team scores revives "
         "one of your out players (first out, first back). If a whole team is out (ALL OUT), the other team gets "
         "+2 bonus and the whole team comes back.\n"
-        "/members or /roster — teams, out players struck through\n"
+        "/members — teams with captains, out players struck through\n"
+        "/score — each player's points (raid + tackle) and team totals\n"
         "/status — scoreboard\n"
         "/pause, /resume, /endgame — host controls\n\n"
         "Max 7 players per team. No reserves — everyone who joins plays."
@@ -421,6 +445,8 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "team_names": {"A": "Team A", "B": "Team B"},
         "captains": {"A": None, "B": None}, "scores": {"A": 0, "B": 0},
         "out_order": {"A": [], "B": []},
+        "stats": {},  # uid -> {"name", "team", "raid", "tackle"}
+        "extras": {"A": 0, "B": 0},  # team points not earned by one player (ALL OUT bonus, opponent timeouts)
         "round": 1, "rounds_total": rounds, "raid_seconds": seconds,
         "attacking": None, "first_attacker": None, "raid": None, "timer_task": None,
         "started": False, "paused": False, "finished": False,
@@ -429,7 +455,7 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await say(context, cid,
               "🏆 <b>NEW KABADDI MATCH</b> 🏆\n\n"
               f"🛠️ Created by: {esc(player_name(u))}\n"
-              "👑 Host: <i>not selected yet</i>\n"
+              "🎙️ Host: <i>not selected yet</i>\n"
               f"🏁 Rounds: {rounds}\n"
               f"⏱️ Timer: {seconds} seconds per turn\n\n"
               "<b>How to set up</b>\n"
@@ -437,7 +463,7 @@ async def newgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
               "2️⃣ Players tap <b>Join</b> below (or /join_a, /join_b)\n"
               "3️⃣ Host picks rounds (buttons below or /setrounds N) and captains (/setcaptain A 1)\n"
               "4️⃣ Host runs /toss, then /startgame\n\n"
-              "📩 Every player: tap <b>Open bot in private</b> and press Start once, so you can send secret numbers.\n"
+              "▶️ Every player: tap <b>Start bot in private</b> and press Start once, so you can send secret numbers.\n"
               "Joining stays open during the match.",
               setup_keyboard(context, g))
 
@@ -455,9 +481,9 @@ async def assign_host(context, g, target, changed_by=None):
     previous = g["host_name"] if g["host_id"] else None
     g["host_id"], g["host_name"] = target.id, player_name(target)
     if previous:
-        head = f"👑 <b>HOST CHANGED</b>\n\nPrevious host: {esc(previous)}\nNew host: {mention(target.id, g['host_name'])}"
+        head = f"🎙️ <b>HOST CHANGED</b>\n\nPrevious host: {esc(previous)}\nNew host: {mention(target.id, g['host_name'])}"
     else:
-        head = f"👑 <b>HOST SELECTED</b>\n\nHost: {mention(target.id, g['host_name'])}"
+        head = f"🎙️ <b>HOST SELECTED</b>\n\nHost: {mention(target.id, g['host_name'])}"
     if changed_by and changed_by.id != target.id:
         head += f"\nChosen by: {esc(player_name(changed_by))}"
     await say(context, g["chat_id"],
@@ -551,7 +577,7 @@ async def register_player(context, g, user, team, added_by=None):
         lines.append("\n⏳ A raid is in progress — they play from the next raid.")
     markup = None
     if user.id not in PM_READY:
-        lines.append("\n📩 Tap the button below and press <b>Start</b> so the bot can message you when you raid.")
+        lines.append("\n▶️ Tap <b>Start bot in private</b> below and press <b>Start</b> so the bot can message you when you raid.")
         markup = pm_keyboard(context)
     await say(context, g["chat_id"], with_next(g, "\n".join(lines)), markup)
     return None
@@ -700,10 +726,10 @@ async def replaceplayer(update: Update, context: ContextTypes.DEFAULT_TYPE):
     note = ""
     if g["captains"][team] == old_uid:
         g["captains"][team] = incoming.id
-        note = "\n👑 Captaincy passes to the new player."
+        note = "\n🎖️ The new player is now Captain."
     markup = None
     if incoming.id not in PM_READY:
-        note += "\n\n📩 New player: tap the button below and press Start so you can raid."
+        note += "\n\n▶️ New player: tap <b>Start bot in private</b> below and press Start so you can raid."
         markup = pm_keyboard(context)
     await say(context, g["chat_id"],
               f"🔄 <b>PLAYER REPLACED</b>\n\n"
@@ -757,10 +783,10 @@ async def setcaptain(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return await update.message.reply_text(f"{pname(g, uid)} is already captain of {team_label(g, team)}.")
     g["captains"][team] = uid
     if old and old in g["players"]:
-        text = (f"👑 <b>CAPTAIN CHANGED</b> — {esc(team_label(g, team))}\n\n"
+        text = (f"🎖️ <b>CAPTAIN CHANGED</b> — {esc(team_label(g, team))}\n\n"
                 f"Previous captain: {esc(pname(g, old))}\nNew captain: {mention(uid, pname(g, uid))}")
     else:
-        text = (f"👑 <b>CAPTAIN SELECTED</b> — {esc(team_label(g, team))}\n\n"
+        text = (f"🎖️ <b>CAPTAIN SELECTED</b> — {esc(team_label(g, team))}\n\n"
                 f"Captain: {mention(uid, pname(g, uid))}")
     await say(context, g["chat_id"], with_next(g, text))
 
@@ -782,13 +808,19 @@ async def toss(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return await update.message.reply_text(f"{team_label(g, team)} needs at least one player.")
         if not g["captains"][team]:
             return await update.message.reply_text(f"Appoint the {team_label(g, team)} captain first: /setcaptain {team} POSITION")
-    g["toss"] = {"started": True, "caller": None, "call": None, "coin": None, "winner": None, "decision": None}
+    if g["toss"]["started"] and not g["toss"]["decision"] and g["toss"]["coin"]:
+        return await update.message.reply_text(
+            f"The toss is done — {team_label(g, g['toss']['winner'])} captain must choose Raid first or Defend first.")
+    caller = random.choice(TEAMS)
+    g["toss"] = {"started": True, "caller": caller, "call": None, "coin": None, "winner": None, "decision": None}
     g["attacking"] = None
     await say(context, g["chat_id"],
               "🪙 <b>TOSS TIME!</b> 🪙\n\n"
               f"🔵 {esc(team_label(g, 'A'))} captain: {captain_mention(g, 'A')}\n"
               f"🔴 {esc(team_label(g, 'B'))} captain: {captain_mention(g, 'B')}\n\n"
-              "The first captain to tap makes the call. Heads or Tails?",
+              f"🎯 Calling the toss: {captain_mention(g, caller)} ({esc(team_label(g, caller))})\n"
+              f"Tap <b>Heads</b> or <b>Tails</b> — {esc(team_label(g, other(caller)))} gets the other side.\n\n"
+              "The toss winner then chooses <b>Raid first</b> or <b>Defend first</b>.",
               toss_keyboard())
 
 
@@ -800,16 +832,20 @@ async def toss_call(context, g, user, call):
         return "The host hasn't started the toss yet."
     if t["coin"]:
         return "The toss is already done."
-    team = captain_team(g, user.id)
-    if team is None:
-        return "Only the two captains can call the toss."
+    team = t.get("caller")
+    if team is None or user.id != g["captains"].get(team):
+        if team and g["captains"].get(team):
+            return f"Only the {team_label(g, team)} captain ({pname(g, g['captains'][team])}) calls this toss."
+        return "Only the calling captain can pick Heads or Tails."
+    other_call = "Tails" if call == "Heads" else "Heads"
     coin = random.choice(["Heads", "Tails"])
     winner = team if call == coin else other(team)
-    t.update(caller=team, call=call, coin=coin, winner=winner)
+    t.update(call=call, coin=coin, winner=winner)
     await say(context, g["chat_id"],
               "🪙 <b>TOSS RESULT</b>\n\n"
-              f"{mention(user.id, player_name(user))} ({esc(team_label(g, team))}) called <b>{call}</b>.\n"
-              f"The coin landed on <b>{coin}</b>!\n\n"
+              f"{team_icon(team)} {esc(team_label(g, team))}: <b>{call}</b> (called by {mention(user.id, player_name(user))})\n"
+              f"{team_icon(other(team))} {esc(team_label(g, other(team)))}: <b>{other_call}</b>\n\n"
+              f"🪙 The coin landed on <b>{coin}</b>!\n\n"
               f"🏆 <b>{esc(team_label(g, winner))}</b> won the toss.\n"
               f"{captain_mention(g, winner)}, choose to raid or defend first.",
               first_keyboard())
@@ -895,7 +931,7 @@ async def startgame(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await say(context, g["chat_id"],
               "🔥 <b>MATCH STARTED!</b> 🔥\n\n" + announcement(g) +
               f"\n\n{captain_mention(g, g['attacking'])}, pick your raider with /raider POSITION.\n"
-              "📩 Players who haven't yet: open the bot privately so it can DM you when you raid.",
+              "▶️ Players who haven't yet: tap <b>Start bot in private</b> so it can DM you when you raid.",
               pm_keyboard(context))
 
 
@@ -946,7 +982,7 @@ async def select_raider(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     f"⚔️ Raiding: {esc(team_label(g, team))}\n"
                     f"🛡️ Defending: {esc(team_label(g, defending))}\n"
                     f"⏱️ {g['raid_seconds']} seconds\n\n"
-                    "🔐 Raider: tap the button to open the bot's private chat and send your number (1–6).\n"
+                    "▶️ Raider: tap <b>Start Bot in Private</b>, press Start, and send your number (1–6).\n"
                     "🛡️ Defenders: wait for the lock confirmation.",
                     raid_keyboard(context, g))
     if msg:
@@ -1130,8 +1166,19 @@ def revive_players(g, team, count):
     return revived
 
 
-def score(g, team, points, lines, reason):
+def credit(g, uid, kind, points):
+    p = g["players"][uid]
+    st = g["stats"].setdefault(uid, {"name": p["name"], "team": p["team"], "raid": 0, "tackle": 0})
+    st["name"] = p["name"]
+    st[kind] += points
+
+
+def score(g, team, points, lines, reason, player=None, kind=None):
     g["scores"][team] += points
+    if player is not None:
+        credit(g, player, kind, points)
+    else:
+        g["extras"][team] += points
     lines.append(f"🏆 {esc(team_label(g, team))} +{points} ({reason}).")
     revived = revive_players(g, team, points)
     if revived:
@@ -1149,6 +1196,7 @@ def apply_all_out(g, lines, bonus=True):
         lines.append(f"\n💥 <b>ALL OUT!</b> {esc(team_label(g, team))} has no players left on the mat.")
         if bonus:
             g["scores"][other(team)] += ALL_OUT_BONUS
+            g["extras"][other(team)] += ALL_OUT_BONUS
             lines.append(f"🎁 {esc(team_label(g, other(team)))} gets +{ALL_OUT_BONUS} bonus points.")
         for uid in back:
             g["players"][uid]["status"] = "active"
@@ -1165,6 +1213,7 @@ async def resolve_raid(g, context, timed_out=False):
     raider, attack, defend = r["raider_id"], r["raiding_team"], r["defending_team"]
     secret = r["raider_number"]
     lines = []
+    gifs = None
 
     if secret is None:
         lines.append(f"⏰ TIME UP! {esc(pname(g, raider))} didn't send a number.")
@@ -1180,21 +1229,28 @@ async def resolve_raid(g, context, timed_out=False):
                 add_strike(g, uid, lines)
             lines.append("")
         if matches:
+            gifs = DEFENDER_OUT_GIFS
             for uid in matches:
                 put_out(g, uid)
             lines.append(f"🎯 NUMBER MATCHED {len(matches)} TIME(S)! Successful raid.")
             lines.extend(f"❌ <s>{esc(pname(g, uid))}</s> is OUT." for uid in matches)
-            score(g, attack, len(matches), lines, f"{len(matches)} defender(s) touched")
+            score(g, attack, len(matches), lines, f"{len(matches)} defender(s) touched",
+                  player=raider, kind="raid")
         else:
+            gifs = RAIDER_OUT_GIFS
             put_out(g, raider)
             lines.append("🛡️ NO MATCH! Raider tackled.")
             lines.append(f"❌ Raider <s>{esc(pname(g, raider))}</s> is OUT.")
-            score(g, defend, 1, lines, "tackle")
+            picks = list(r["defender_numbers"].items())  # in submission order
+            tackler = min(picks, key=lambda kv: abs(kv[1] - secret))[0] if picks else None
+            if tackler is not None:
+                lines.append(f"💪 Tackle credited to {esc(pname(g, tackler))} (closest number).")
+            score(g, defend, 1, lines, "tackle", player=tackler, kind="tackle")
 
     apply_all_out(g, lines)
 
     g["raid"] = None
-    await say(context, g["chat_id"],
+    await say_gif(context, g["chat_id"], gifs,
               "🏁 <b>RAID RESULT</b> 🏁\n\n" + "\n".join(lines) +
               f"\n\n🔵 {esc(team_label(g, 'A'))}: {g['scores']['A']}"
               f"\n🔴 {esc(team_label(g, 'B'))}: {g['scores']['B']}")
@@ -1219,13 +1275,51 @@ async def members(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not g:
         return
     text = ("🏆 <b>KABADDI ARENA — MEMBERS</b>\n"
-            f"👑 Host: {esc(g['host_name'])}\n\n"
+            f"🎙️ Host: {esc(g['host_name'])}\n\n"
             f"{format_team(g, 'A')}\n\n{format_team(g, 'B')}\n"
             f"{out_sections(g)}")
     if g["started"]:
         text += (f"\n\n🔵 {esc(team_label(g, 'A'))}: {g['scores']['A']} | "
                  f"🔴 {esc(team_label(g, 'B'))}: {g['scores']['B']}")
     await say(context, g["chat_id"], text)
+
+
+def score_text(g):
+    state = "FINISHED" if g["finished"] else "PAUSED" if g["paused"] else "LIVE" if g["started"] else "SETUP"
+    out = [f"📊 <b>KABADDI ARENA — SCORES</b>",
+           f"Status: {state} | Round {min(g['round'], g['rounds_total'])}/{g['rounds_total']}"]
+    for team in TEAMS:
+        out.append(f"\n{team_icon(team)} <b>{esc(team_label(g, team))}</b> — <b>{g['scores'][team]}</b> points")
+        shown = set()
+        rows = list(g["teams"][team]) + [u for u, st in g["stats"].items()
+                                        if st["team"] == team and u not in g["teams"][team]]
+        if not rows:
+            out.append("   No players yet.")
+        for i, uid in enumerate(rows, 1):
+            st = g["stats"].get(uid, {"raid": 0, "tackle": 0})
+            p = g["players"].get(uid)
+            name = esc(p["name"] if p else st.get("name", "?"))
+            cap = " (Captain)" if g["captains"][team] == uid else ""
+            if not p:
+                name, cap = f"{name} (left)", ""
+            elif p["status"] in OUT_STATUSES:
+                name = f"<s>{name}</s>"
+            total = st["raid"] + st["tackle"]
+            out.append(f"   {i}. {name}{cap} — <b>{total}</b> (raid {st['raid']}, tackle {st['tackle']})")
+        if g["extras"][team]:
+            out.append(f"   ➕ Bonus / opponent timeouts: <b>{g['extras'][team]}</b>")
+        out.append(f"   <b>Total: {g['scores'][team]}</b>")
+    a, b = g["scores"]["A"], g["scores"]["B"]
+    lead = (f"{esc(team_label(g, 'A'))} leads by {a - b}" if a > b
+            else f"{esc(team_label(g, 'B'))} leads by {b - a}" if b > a else "Scores level")
+    out.append(f"\n🏆 {lead}")
+    return "\n".join(out)
+
+
+async def score_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    g = await need_game(update)
+    if g:
+        await say(context, g["chat_id"], score_text(g))
 
 
 async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1331,6 +1425,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pass
 
 
+async def gif_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    anim = update.message.animation
+    if not anim:
+        return
+    await update.message.reply_text(
+        "🎞️ GIF ID (paste it into .env):\n\n"
+        f"<code>{esc(anim.file_id)}</code>\n\n"
+        "Example:\nDEFENDER_OUT_GIF=that_id\nRAIDER_OUT_GIF=another_id\n"
+        "Several GIFs? Separate them with commas — one is picked at random.",
+        parse_mode="HTML")
+
+
 async def on_error(update, context):
     logger.error("Unhandled error", exc_info=context.error)
 
@@ -1344,16 +1450,17 @@ def main():
         ("join", join), ("join_a", join_a), ("join_b", join_b),
         ("addplayer", addplayer), ("removeplayer", removeplayer),
         ("replaceplayer", replaceplayer), ("sethost", sethost), ("changehost", sethost),
-        ("setrounds", setrounds), ("members", members), ("roster", members),
+        ("setrounds", setrounds), ("members", members), ("roster", members), ("list", members),
         ("changecaptain", setcaptain), ("teamname", teamname), ("setcaptain", setcaptain),
         ("toss", toss), ("heads", heads), ("tails", tails),
         ("raidfirst", raidfirst), ("defendfirst", defendfirst),
         ("startgame", startgame), ("raider", select_raider), ("raid", raid),
-        ("status", status), ("pause", pause), ("resume", resume), ("endgame", endgame),
+        ("status", status), ("score", score_cmd), ("scores", score_cmd), ("pause", pause), ("resume", resume), ("endgame", endgame),
     ]
     for command, callback in handlers:
         app.add_handler(CommandHandler(command, callback))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.ANIMATION, gif_id))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, number_input))
     app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.TEXT & ~filters.COMMAND, number_input))
     app.add_error_handler(on_error)
